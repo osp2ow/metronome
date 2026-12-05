@@ -514,6 +514,10 @@
   .list-item-pin.active { color: var(--accent); }
   .list-item-pin svg { width: 19px; height: 19px; }
   .list-item.is-home { border: 1px solid var(--accent); }
+  .list-item-pin:hover { color: var(--text-main); }
+  .list-header .list-item-pin svg { width: 20px; height: 20px; }
+  /* +/- 버튼 꾹 누를 때 iOS 길게누르기 메뉴/선택/스크롤로 터치가 취소되는 것 방지 */
+  .pm-btn { touch-action: manipulation; -webkit-touch-callout: none; -webkit-user-select: none; }
 
   /* ---- Home song strip (활성화된 세트리스트) ---- */
   /* ---- 세트리스트에 노래 저장하는 중일 때 배너 ---- */
@@ -993,6 +997,8 @@ function App() {
   // 노래 추가는 메트로놈 화면 자체에서 상세 설정(서브디비전/악센트 패턴 포함) 후 저장하는 방식
   const [songEditorFor, setSongEditorFor] = useState(null); // 저장 대상 세트리스트 id, null이면 편집 모드 아님
   const [songEditorTitle, setSongEditorTitle] = useState("");
+  const [songEditorSongId, setSongEditorSongId] = useState(null); // 수정 중인 곡 id (null이면 새 곡 추가)
+  const [editingSetlistId, setEditingSetlistId] = useState(null); // 이름 수정 중인 세트리스트 id (null이면 새로 추가)
 
   // 오토메이터 (N마디 또는 N초마다 M BPM씩 자동 증가)
   const [automatorOn, setAutomatorOn] = useState(false);
@@ -1419,21 +1425,57 @@ function App() {
   const holdTimeoutRef = useRef(null);
   const holdIntervalRef = useRef(null);
   const longPressRef = useRef(false);
+  const endHold = () => {
+    clearTimeout(holdTimeoutRef.current);
+    clearInterval(holdIntervalRef.current);
+    holdTimeoutRef.current = null;
+    holdIntervalRef.current = null;
+  };
   const startHold = (delta) => {
+    endHold(); // 이전 타이머가 남아있으면 먼저 정리 (안 그러면 interval이 고아가 되어 BPM이 혼자 계속 오름)
     longPressRef.current = false;
     holdTimeoutRef.current = setTimeout(() => {
       longPressRef.current = true;
       changeBpm(delta);
+      clearInterval(holdIntervalRef.current);
       holdIntervalRef.current = setInterval(() => changeBpm(delta), 320);
     }, 400);
   };
-  const endHold = () => {
-    clearTimeout(holdTimeoutRef.current);
-    clearInterval(holdIntervalRef.current);
-  };
+  // 터치가 취소되거나(스크롤/길게누르기 메뉴/전화 등) 손가락을 다른 곳에서 떼도 반드시 멈추도록
+  // 버튼 이벤트 외에 window 레벨에서도 해제한다
+  useEffect(() => {
+    const stop = () => endHold();
+    window.addEventListener("pointerup", stop);
+    window.addEventListener("pointercancel", stop);
+    window.addEventListener("touchend", stop);
+    window.addEventListener("touchcancel", stop);
+    window.addEventListener("mouseup", stop);
+    window.addEventListener("blur", stop);
+    const onVis = () => { if (document.visibilityState !== "visible") endHold(); };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      stop();
+      window.removeEventListener("pointerup", stop);
+      window.removeEventListener("pointercancel", stop);
+      window.removeEventListener("touchend", stop);
+      window.removeEventListener("touchcancel", stop);
+      window.removeEventListener("mouseup", stop);
+      window.removeEventListener("blur", stop);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, []);
   const handlePmClick = (delta) => {
     if (!longPressRef.current) changeBpm(delta);
   };
+  const holdProps = (holdDelta, clickDelta) => ({
+    onPointerDown: () => startHold(holdDelta),
+    onPointerUp: endHold,
+    onPointerLeave: endHold,
+    onPointerCancel: endHold,
+    onLostPointerCapture: endHold,
+    onContextMenu: (e) => e.preventDefault(),
+    onClick: () => handlePmClick(clickDelta),
+  });
 
   // 세트리스트 / 노래 관리 (Firestore와 실시간 동기화)
   const [dbAvailable, setDbAvailable] = useState(!!window.__db);
@@ -1459,10 +1501,24 @@ function App() {
     if (!window.__db) return;
     const name = newSetlistName.trim();
     if (!name) return;
-    const id = "sl_" + Date.now();
-    window.__db.collection("setlists").doc(id).set({ name, songs: [] });
-    setNewSetlistName("");
+    if (editingSetlistId) {
+      // 이름 수정 (곡 목록은 그대로 유지)
+      window.__db.collection("setlists").doc(editingSetlistId).update({ name });
+    } else {
+      const id = "sl_" + Date.now();
+      window.__db.collection("setlists").doc(id).set({ name, songs: [] });
+    }
+    closeSetlistModal();
+  };
+  const closeSetlistModal = () => {
     setShowAddSetlist(false);
+    setNewSetlistName("");
+    setEditingSetlistId(null);
+  };
+  const openRenameSetlist = (sl) => {
+    setEditingSetlistId(sl.id);
+    setNewSetlistName(sl.name);
+    setShowAddSetlist(true);
   };
   const deleteSetlist = (id) => {
     if (!window.__db) return;
@@ -1471,14 +1527,26 @@ function App() {
       window.__db.collection("meta").doc("app").set({ homeSetlistId: null }, { merge: true });
     }
   };
-  const enterSongEditor = (setlistId) => {
+  const enterSongEditor = (setlistId, song) => {
     setActiveSetlistId(setlistId);
     setSongEditorFor(setlistId);
-    setSongEditorTitle("");
+    if (song) {
+      // 기존 곡 수정: 저장된 값을 메트로놈 화면에 불러와서 제목/BPM/박자/서브디비전/악센트를 고칠 수 있게 함
+      setSongEditorSongId(song.id);
+      setSongEditorTitle(song.title || "");
+      setBpm(song.bpm);
+      setTimeSig(song.timeSig);
+      if (song.subdivision) setSubdivision(song.subdivision);
+      if (song.beatPattern) setBeatPattern(song.beatPattern);
+    } else {
+      setSongEditorSongId(null);
+      setSongEditorTitle("");
+    }
     setView("metronome");
   };
   const cancelSongEditor = () => {
     setSongEditorFor(null);
+    setSongEditorSongId(null);
     setSongEditorTitle("");
     setView("songs");
   };
@@ -1487,7 +1555,7 @@ function App() {
     const title = songEditorTitle.trim();
     if (!title) return;
     const song = {
-      id: "song_" + Date.now(),
+      id: songEditorSongId || "song_" + Date.now(),
       title,
       bpm,
       timeSig,
@@ -1495,9 +1563,15 @@ function App() {
       beatPattern,
     };
     const current = setlists.find(sl => sl.id === songEditorFor);
-    const newSongs = current ? [...current.songs, song] : [song];
+    let newSongs;
+    if (songEditorSongId && current) {
+      newSongs = current.songs.map(s => (s.id === songEditorSongId ? song : s)); // 같은 자리에서 수정
+    } else {
+      newSongs = current ? [...current.songs, song] : [song];
+    }
     window.__db.collection("setlists").doc(songEditorFor).update({ songs: newSongs });
     setSongEditorFor(null);
+    setSongEditorSongId(null);
     setSongEditorTitle("");
     setView("songs");
   };
@@ -1625,7 +1699,7 @@ function App() {
         {songEditorFor && (
           <div className="song-editor-banner">
             <div className="song-editor-banner-label">
-              {(setlists.find(sl => sl.id === songEditorFor) || {}).name || "세트리스트"}에 노래 저장
+              {(setlists.find(sl => sl.id === songEditorFor) || {}).name || "세트리스트"}{songEditorSongId ? " · 노래 수정" : "에 노래 저장"}
             </div>
             <input
               className="field-input song-editor-title-input"
@@ -1635,7 +1709,7 @@ function App() {
               placeholder="곡 제목을 입력하세요"
               autoFocus
             />
-            <div className="song-editor-hint">아래에서 BPM·박자표·서브디비전·악센트를 원하는 대로 맞춘 뒤 저장하세요</div>
+            <div className="song-editor-hint">{songEditorSongId ? "제목·BPM·박자표·서브디비전·악센트를 고친 뒤 저장하세요" : "아래에서 BPM·박자표·서브디비전·악센트를 원하는 대로 맞춘 뒤 저장하세요"}</div>
             <div className="modal-actions">
               <button className="modal-btn-cancel" onClick={cancelSongEditor}>취소</button>
               <button className="modal-btn-save" onClick={saveSongFromEditor}>저장</button>
@@ -1753,10 +1827,7 @@ function App() {
           <div className="main-card-row bpm-top-row">
             <div className="row1-mobile">
               <button className="pm-btn"
-                onPointerDown={() => startHold(-10)}
-                onPointerUp={endHold}
-                onPointerLeave={endHold}
-                onClick={() => handlePmClick(-1)}
+                {...holdProps(-10, -1)}
               >−</button>
               <div className="bpm-center">
                 <span className="note-symbol">♩=</span>
@@ -1769,10 +1840,7 @@ function App() {
                 <span className="bpm-unit">BPM</span>
               </div>
               <button className="pm-btn"
-                onPointerDown={() => startHold(10)}
-                onPointerUp={endHold}
-                onPointerLeave={endHold}
-                onClick={() => handlePmClick(1)}
+                {...holdProps(10, 1)}
               >+</button>
             </div>
             <div className="row1-desktop-quick">
@@ -1788,10 +1856,7 @@ function App() {
           <div className="main-card-row playrow">
             <div className="bpm-cluster-desktop">
               <button className="pm-btn"
-                onPointerDown={() => startHold(-10)}
-                onPointerUp={endHold}
-                onPointerLeave={endHold}
-                onClick={() => handlePmClick(-1)}
+                {...holdProps(-10, -1)}
               >−</button>
               <div className="bpm-center">
                 <span className="note-symbol">♩=</span>
@@ -1804,10 +1869,7 @@ function App() {
                 <span className="bpm-unit">BPM</span>
               </div>
               <button className="pm-btn"
-                onPointerDown={() => startHold(10)}
-                onPointerUp={endHold}
-                onPointerLeave={endHold}
-                onClick={() => handlePmClick(1)}
+                {...holdProps(10, 1)}
               >+</button>
             </div>
             <button className={"play-btn-lg" + (playing ? " playing" : "")} onClick={togglePlay}>
@@ -1958,6 +2020,9 @@ function App() {
                 >
                   <svg viewBox="0 0 24 24" fill={sl.id === homeSetlistId ? "currentColor" : "none"} stroke="currentColor" strokeWidth="2"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 1 1 0 0 0 1-1V3H7v2a1 1 0 0 0 1 1 1 1 0 0 1 1 1z"/></svg>
                 </button>
+                <button className="list-item-pin" title="이름 수정" onClick={(e) => { e.stopPropagation(); openRenameSetlist(sl); }}>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+                </button>
                 <button className="list-item-del" onClick={(e) => { e.stopPropagation(); deleteSetlist(sl.id); }}>✕</button>
               </div>
             </div>
@@ -1974,6 +2039,9 @@ function App() {
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="15 18 9 12 15 6"/></svg>
             </button>
             <div className="list-title">{activeSetlist.name}</div>
+            <button className="list-item-pin" title="세트리스트 이름 수정" onClick={() => openRenameSetlist(activeSetlist)}>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+            </button>
           </div>
 
           {activeSetlist.songs.length === 0 && <div className="list-empty">아직 등록된 노래가 없어요.</div>}
@@ -1984,7 +2052,12 @@ function App() {
                 <div className="list-item-title">{song.title}</div>
                 <div className="list-item-sub">♩={song.bpm} BPM · {song.timeSig}</div>
               </div>
-              <button className="list-item-del" onClick={(e) => { e.stopPropagation(); deleteSong(song.id); }}>✕</button>
+              <div className="list-item-actions">
+                <button className="list-item-pin" title="곡 수정" onClick={(e) => { e.stopPropagation(); enterSongEditor(activeSetlist.id, song); }}>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+                </button>
+                <button className="list-item-del" onClick={(e) => { e.stopPropagation(); deleteSong(song.id); }}>✕</button>
+              </div>
             </div>
           ))}
 
@@ -1993,9 +2066,9 @@ function App() {
       )}
 
       {showAddSetlist && (
-        <div className="popover-backdrop" onClick={() => setShowAddSetlist(false)}>
+        <div className="popover-backdrop" onClick={closeSetlistModal}>
           <div className="popover" onClick={e => e.stopPropagation()}>
-            <h3>새 세트리스트</h3>
+            <h3>{editingSetlistId ? "세트리스트 이름 수정" : "새 세트리스트"}</h3>
             <div className="field-label">이름 (예: 8월 12일 공연)</div>
             <input
               className="field-input"
@@ -2006,8 +2079,8 @@ function App() {
               autoFocus
             />
             <div className="modal-actions">
-              <button className="modal-btn-cancel" onClick={() => { setShowAddSetlist(false); setNewSetlistName(""); }}>취소</button>
-              <button className="modal-btn-save" onClick={addSetlist}>추가</button>
+              <button className="modal-btn-cancel" onClick={closeSetlistModal}>취소</button>
+              <button className="modal-btn-save" onClick={addSetlist}>{editingSetlistId ? "저장" : "추가"}</button>
             </div>
           </div>
         </div>
